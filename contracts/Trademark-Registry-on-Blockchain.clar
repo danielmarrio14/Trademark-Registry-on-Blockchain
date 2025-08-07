@@ -6,6 +6,15 @@
 (define-constant ERR_INVALID_HASH (err u5))
 (define-constant ERR_INVALID_NAME (err u6))
 
+(define-constant ERR_DISPUTE_EXISTS (err u7))
+(define-constant ERR_DISPUTE_NOT_FOUND (err u8))
+(define-constant ERR_ALREADY_VOTED (err u9))
+(define-constant ERR_DISPUTE_ENDED (err u10))
+(define-constant ERR_INSUFFICIENT_STAKE (err u11))
+
+(define-data-var dispute-stake uint u500000)
+(define-data-var voting-period uint u1008)
+
 (define-map trademarks
   { name: (string-ascii 50) }
   {
@@ -210,4 +219,109 @@
       expires-at: u0
     }
   )
+)
+
+(define-map disputes
+  { dispute-id: uint }
+  {
+    trademark-name: (string-ascii 50),
+    challenger: principal,
+    stake: uint,
+    votes-for: uint,
+    votes-against: uint,
+    created-at: uint,
+    ends-at: uint,
+    resolved: bool
+  }
+)
+
+(define-map dispute-votes
+  { dispute-id: uint, voter: principal }
+  { vote: bool, stake: uint }
+)
+
+(define-data-var next-dispute-id uint u1)
+
+(define-public (create-dispute (trademark-name (string-ascii 50)) (evidence (string-ascii 200)))
+  (let (
+    (trademark (unwrap! (map-get? trademarks { name: trademark-name }) ERR_TRADEMARK_NOT_FOUND))
+    (dispute-id (var-get next-dispute-id))
+    (stake-amount (var-get dispute-stake))
+    (current-height stacks-block-height)
+    (end-height (+ current-height (var-get voting-period)))
+  )
+    (asserts! (not (is-eq (get owner trademark) tx-sender)) ERR_UNAUTHORIZED)
+    (asserts! (get is-active trademark) ERR_TRADEMARK_NOT_FOUND)
+    (asserts! (is-none (get-active-dispute trademark-name)) ERR_DISPUTE_EXISTS)
+    
+    (try! (stx-transfer? stake-amount tx-sender (as-contract tx-sender)))
+    
+    (map-set disputes
+      { dispute-id: dispute-id }
+      {
+        trademark-name: trademark-name,
+        challenger: tx-sender,
+        stake: stake-amount,
+        votes-for: u0,
+        votes-against: u0,
+        created-at: current-height,
+        ends-at: end-height,
+        resolved: false
+      }
+    )
+    
+    (var-set next-dispute-id (+ dispute-id u1))
+    (ok dispute-id)
+  )
+)
+
+(define-public (vote-on-dispute (dispute-id uint) (support bool) (vote-stake uint))
+  (let (
+    (dispute (unwrap! (map-get? disputes { dispute-id: dispute-id }) ERR_DISPUTE_NOT_FOUND))
+    (current-height stacks-block-height)
+  )
+    (asserts! (< current-height (get ends-at dispute)) ERR_DISPUTE_ENDED)
+    (asserts! (not (get resolved dispute)) ERR_DISPUTE_ENDED)
+    (asserts! (> vote-stake u0) ERR_INSUFFICIENT_STAKE)
+    (asserts! (is-none (map-get? dispute-votes { dispute-id: dispute-id, voter: tx-sender })) ERR_ALREADY_VOTED)
+    
+    (try! (stx-transfer? vote-stake tx-sender (as-contract tx-sender)))
+    
+    (map-set dispute-votes
+      { dispute-id: dispute-id, voter: tx-sender }
+      { vote: support, stake: vote-stake }
+    )
+    
+    (map-set disputes
+      { dispute-id: dispute-id }
+      (merge dispute {
+        votes-for: (if support (+ (get votes-for dispute) vote-stake) (get votes-for dispute)),
+        votes-against: (if support (get votes-against dispute) (+ (get votes-against dispute) vote-stake))
+      })
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-active-dispute (trademark-name (string-ascii 50)))
+  (let ((current-height stacks-block-height))
+    (if (match (map-get? disputes { dispute-id: u1 })
+          dispute (and (is-eq (get trademark-name dispute) trademark-name)
+                      (not (get resolved dispute))
+                      (< current-height (get ends-at dispute)))
+          false)
+      (some u1)
+      (if (match (map-get? disputes { dispute-id: u2 })
+            dispute (and (is-eq (get trademark-name dispute) trademark-name)
+                        (not (get resolved dispute))
+                        (< current-height (get ends-at dispute)))
+            false)
+        (some u2)
+        (if (match (map-get? disputes { dispute-id: u3 })
+              dispute (and (is-eq (get trademark-name dispute) trademark-name)
+                          (not (get resolved dispute))
+                          (< current-height (get ends-at dispute)))
+              false)
+          (some u3)
+          none))))
 )
