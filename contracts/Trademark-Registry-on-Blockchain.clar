@@ -12,6 +12,12 @@
 (define-constant ERR_DISPUTE_ENDED (err u10))
 (define-constant ERR_INSUFFICIENT_STAKE (err u11))
 
+(define-constant ERR_LICENSE_EXISTS (err u12))
+(define-constant ERR_LICENSE_NOT_FOUND (err u13))
+(define-constant ERR_LICENSE_EXPIRED (err u14))
+(define-constant ERR_NOT_LICENSEE (err u15))
+(define-constant ERR_SELF_LICENSE (err u16))
+
 (define-data-var dispute-stake uint u500000)
 (define-data-var voting-period uint u1008)
 
@@ -324,4 +330,120 @@
               false)
           (some u3)
           none))))
+)
+
+
+
+(define-map licenses
+  { trademark-name: (string-ascii 50), licensee: principal }
+  {
+    licensor: principal,
+    fee-per-period: uint,
+    period-blocks: uint,
+    granted-at: uint,
+    expires-at: uint,
+    auto-renew: bool,
+    is-active: bool
+  }
+)
+
+(define-map license-revenue
+  { owner: principal }
+  { total-earned: uint }
+)
+
+(define-data-var license-platform-fee uint u50000)
+
+(define-public (create-license (trademark-name (string-ascii 50)) (licensee principal) 
+                              (fee-per-period uint) (period-blocks uint) (auto-renew bool))
+  (let (
+    (trademark (unwrap! (map-get? trademarks { name: trademark-name }) ERR_TRADEMARK_NOT_FOUND))
+    (current-height stacks-block-height)
+    (expires-at (+ current-height period-blocks))
+    (platform-fee (var-get license-platform-fee))
+  )
+    (asserts! (is-eq (get owner trademark) tx-sender) ERR_UNAUTHORIZED)
+    (asserts! (get is-active trademark) ERR_TRADEMARK_NOT_FOUND)
+    (asserts! (not (is-eq tx-sender licensee)) ERR_SELF_LICENSE)
+    (asserts! (is-none (map-get? licenses { trademark-name: trademark-name, licensee: licensee })) ERR_LICENSE_EXISTS)
+    
+    (try! (stx-transfer? fee-per-period licensee tx-sender))
+    (try! (stx-transfer? platform-fee licensee CONTRACT_OWNER))
+    
+    (map-set licenses
+      { trademark-name: trademark-name, licensee: licensee }
+      {
+        licensor: tx-sender,
+        fee-per-period: fee-per-period,
+        period-blocks: period-blocks,
+        granted-at: current-height,
+        expires-at: expires-at,
+        auto-renew: auto-renew,
+        is-active: true
+      }
+    )
+    
+    (map-set license-revenue
+      { owner: tx-sender }
+      { total-earned: (+ (get-license-revenue tx-sender) fee-per-period) }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (renew-license (trademark-name (string-ascii 50)) (licensor principal))
+  (let (
+    (license (unwrap! (map-get? licenses { trademark-name: trademark-name, licensee: tx-sender }) ERR_LICENSE_NOT_FOUND))
+    (current-height stacks-block-height)
+    (new-expires-at (+ current-height (get period-blocks license)))
+    (fee (get fee-per-period license))
+  )
+    (asserts! (is-eq (get licensor license) licensor) ERR_UNAUTHORIZED)
+    (asserts! (get is-active license) ERR_LICENSE_NOT_FOUND)
+    
+    (try! (stx-transfer? fee tx-sender licensor))
+    
+    (map-set licenses
+      { trademark-name: trademark-name, licensee: tx-sender }
+      (merge license { expires-at: new-expires-at })
+    )
+    
+    (map-set license-revenue
+      { owner: licensor }
+      { total-earned: (+ (get-license-revenue licensor) fee) }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (terminate-license (trademark-name (string-ascii 50)) (licensee principal))
+  (let (
+    (license (unwrap! (map-get? licenses { trademark-name: trademark-name, licensee: licensee }) ERR_LICENSE_NOT_FOUND))
+  )
+    (asserts! (is-eq (get licensor license) tx-sender) ERR_UNAUTHORIZED)
+    (asserts! (get is-active license) ERR_LICENSE_NOT_FOUND)
+    
+    (map-set licenses
+      { trademark-name: trademark-name, licensee: licensee }
+      (merge license { is-active: false })
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-license (trademark-name (string-ascii 50)) (licensee principal))
+  (map-get? licenses { trademark-name: trademark-name, licensee: licensee })
+)
+
+(define-read-only (is-licensed (trademark-name (string-ascii 50)) (licensee principal))
+  (match (map-get? licenses { trademark-name: trademark-name, licensee: licensee })
+    license (and (get is-active license) (< stacks-block-height (get expires-at license)))
+    false
+  )
+)
+
+(define-read-only (get-license-revenue (owner principal))
+  (default-to u0 (get total-earned (map-get? license-revenue { owner: owner })))
 )
