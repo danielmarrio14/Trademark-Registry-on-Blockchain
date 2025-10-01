@@ -18,6 +18,12 @@
 (define-constant ERR_NOT_LICENSEE (err u15))
 (define-constant ERR_SELF_LICENSE (err u16))
 
+(define-constant ERR_ESCROW_EXISTS (err u20))
+(define-constant ERR_ESCROW_NOT_FOUND (err u21))
+(define-constant ERR_NOT_SELLER (err u22))
+(define-constant ERR_NOT_BUYER (err u23))
+(define-constant ERR_INVALID_PRICE (err u24))
+
 (define-data-var dispute-stake uint u500000)
 (define-data-var voting-period uint u1008)
 
@@ -446,4 +452,98 @@
 
 (define-read-only (get-license-revenue (owner principal))
   (default-to u0 (get total-earned (map-get? license-revenue { owner: owner })))
+)
+
+
+(define-map transfer-escrows
+  { trademark-name: (string-ascii 50) }
+  {
+    seller: principal,
+    buyer: principal,
+    price: uint,
+    created-at: uint,
+    expires-at: uint
+  }
+)
+
+(define-data-var escrow-duration uint u144)
+
+(define-public (create-transfer-offer (trademark-name (string-ascii 50)) (buyer principal) (price uint))
+  (let (
+    (trademark (unwrap! (map-get? trademarks { name: trademark-name }) ERR_TRADEMARK_NOT_FOUND))
+    (current-height stacks-block-height)
+    (expires-at (+ current-height (var-get escrow-duration)))
+  )
+    (asserts! (is-eq (get owner trademark) tx-sender) ERR_UNAUTHORIZED)
+    (asserts! (get is-active trademark) ERR_TRADEMARK_NOT_FOUND)
+    (asserts! (> price u0) ERR_INVALID_PRICE)
+    (asserts! (is-none (map-get? transfer-escrows { trademark-name: trademark-name })) ERR_ESCROW_EXISTS)
+    
+    (map-set transfer-escrows
+      { trademark-name: trademark-name }
+      {
+        seller: tx-sender,
+        buyer: buyer,
+        price: price,
+        created-at: current-height,
+        expires-at: expires-at
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (accept-transfer-offer (trademark-name (string-ascii 50)))
+  (let (
+    (escrow (unwrap! (map-get? transfer-escrows { trademark-name: trademark-name }) ERR_ESCROW_NOT_FOUND))
+    (trademark (unwrap! (map-get? trademarks { name: trademark-name }) ERR_TRADEMARK_NOT_FOUND))
+    (seller (get seller escrow))
+    (price (get price escrow))
+    (current-height stacks-block-height)
+  )
+    (asserts! (is-eq tx-sender (get buyer escrow)) ERR_NOT_BUYER)
+    (asserts! (< current-height (get expires-at escrow)) ERR_DISPUTE_ENDED)
+    (asserts! (is-eq (get owner trademark) seller) ERR_INVALID_OWNER)
+    
+    (try! (stx-transfer? price tx-sender seller))
+    
+    (map-set trademarks
+      { name: trademark-name }
+      (merge trademark { owner: tx-sender })
+    )
+    
+    (map-set trademark-owners
+      { owner: seller }
+      { trademark-count: (- (get-owner-trademark-count seller) u1) }
+    )
+    
+    (map-set trademark-owners
+      { owner: tx-sender }
+      { trademark-count: (+ (get-owner-trademark-count tx-sender) u1) }
+    )
+    
+    (map-delete transfer-escrows { trademark-name: trademark-name })
+    (ok true)
+  )
+)
+
+(define-public (cancel-transfer-offer (trademark-name (string-ascii 50)))
+  (let (
+    (escrow (unwrap! (map-get? transfer-escrows { trademark-name: trademark-name }) ERR_ESCROW_NOT_FOUND))
+  )
+    (asserts! (is-eq tx-sender (get seller escrow)) ERR_NOT_SELLER)
+    (map-delete transfer-escrows { trademark-name: trademark-name })
+    (ok true)
+  )
+)
+
+(define-read-only (get-transfer-offer (trademark-name (string-ascii 50)))
+  (map-get? transfer-escrows { trademark-name: trademark-name })
+)
+
+(define-read-only (is-transfer-offer-active (trademark-name (string-ascii 50)))
+  (match (map-get? transfer-escrows { trademark-name: trademark-name })
+    escrow (< stacks-block-height (get expires-at escrow))
+    false
+  )
 )
