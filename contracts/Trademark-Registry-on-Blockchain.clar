@@ -24,6 +24,12 @@
 (define-constant ERR_NOT_BUYER (err u23))
 (define-constant ERR_INVALID_PRICE (err u24))
 
+(define-constant ERR_PORTFOLIO_EXISTS (err u30))
+(define-constant ERR_PORTFOLIO_NOT_FOUND (err u31))
+(define-constant ERR_NOT_PORTFOLIO_OWNER (err u32))
+(define-constant ERR_TRADEMARK_IN_PORTFOLIO (err u33))
+(define-constant ERR_PORTFOLIO_LIMIT (err u34))
+
 (define-data-var dispute-stake uint u500000)
 (define-data-var voting-period uint u1008)
 
@@ -546,4 +552,86 @@
     escrow (< stacks-block-height (get expires-at escrow))
     false
   )
+)
+
+(define-map portfolios
+  { portfolio-id: uint }
+  {
+    owner: principal,
+    name: (string-ascii 30),
+    created-at: uint,
+    trademark-count: uint
+  }
+)
+
+(define-map portfolio-memberships
+  { trademark-name: (string-ascii 50) }
+  { portfolio-id: uint }
+)
+
+(define-data-var next-portfolio-id uint u1)
+(define-data-var max-portfolio-size uint u50)
+
+(define-public (create-portfolio (portfolio-name (string-ascii 30)) (trademark-names (list 20 (string-ascii 50))))
+  (let (
+    (portfolio-id (var-get next-portfolio-id))
+    (current-height stacks-block-height)
+    (trademark-count (len trademark-names))
+  )
+    (asserts! (> (len portfolio-name) u0) ERR_INVALID_NAME)
+    (asserts! (> trademark-count u0) ERR_INVALID_NAME)
+    (asserts! (<= trademark-count (var-get max-portfolio-size)) ERR_PORTFOLIO_LIMIT)
+    (asserts! (fold check-trademark-ownership trademark-names true) ERR_UNAUTHORIZED)
+    (asserts! (fold check-no-portfolio-membership trademark-names true) ERR_TRADEMARK_IN_PORTFOLIO)
+    
+    (map-set portfolios
+      { portfolio-id: portfolio-id }
+      {
+        owner: tx-sender,
+        name: portfolio-name,
+        created-at: current-height,
+        trademark-count: trademark-count
+      }
+    )
+    
+    (fold add-to-portfolio trademark-names portfolio-id)
+    (var-set next-portfolio-id (+ portfolio-id u1))
+    (ok portfolio-id)
+  )
+)
+
+(define-public (transfer-portfolio (portfolio-id uint) (new-owner principal))
+  (let (
+    (portfolio (unwrap! (map-get? portfolios { portfolio-id: portfolio-id }) ERR_PORTFOLIO_NOT_FOUND))
+  )
+    (asserts! (is-eq (get owner portfolio) tx-sender) ERR_NOT_PORTFOLIO_OWNER)
+    (map-set portfolios { portfolio-id: portfolio-id } (merge portfolio { owner: new-owner }))
+    (ok true)
+  )
+)
+
+(define-private (check-trademark-ownership (trademark-name (string-ascii 50)) (acc bool))
+  (match (map-get? trademarks { name: trademark-name })
+    trademark (and acc (is-eq (get owner trademark) tx-sender) (get is-active trademark))
+    false
+  )
+)
+
+(define-private (check-no-portfolio-membership (trademark-name (string-ascii 50)) (acc bool))
+  (and acc (is-none (map-get? portfolio-memberships { trademark-name: trademark-name })))
+)
+
+(define-private (add-to-portfolio (trademark-name (string-ascii 50)) (portfolio-id uint))
+  (begin
+    (map-set portfolio-memberships { trademark-name: trademark-name } { portfolio-id: portfolio-id })
+    portfolio-id
+  )
+)
+
+(define-read-only (get-portfolio (portfolio-id uint))
+  (map-get? portfolios { portfolio-id: portfolio-id })
+)
+
+(define-read-only (get-trademark-portfolio (trademark-name (string-ascii 50)))
+  (map-get? portfolio-memberships { trademark-name: trademark-name })
 )
